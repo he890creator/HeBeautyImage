@@ -1,0 +1,579 @@
+import os
+import random
+import numpy as np
+import glob
+import cv2
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from matplotlib import pyplot as plt
+from torch import nn
+from torch.utils.data import Dataset, DataLoader
+from torchvision.transforms import transforms
+from tqdm import tqdm
+import csv  # 新增：导入csv模块
+import pandas as pd  # 新增：导入pandas用于数据处理
+from datetime import datetime  # 新增：导入datetime用于时间戳
+
+# 数据目录 - 请确保这个路径正确
+kaggle_3m = "../data/images/"
+
+# 检查路径是否存在
+if not os.path.exists(kaggle_3m):
+    print(f"错误: 路径 {kaggle_3m} 不存在!")
+    # 使用当前目录下的示例数据或创建空列表
+    data_new_img = []
+    data_new_label = []
+else:
+    # 循环遍历目录中的文件，将文件名放进一个列表
+    dirs = glob.glob(kaggle_3m + '*')
+    print(f"找到 {len(dirs)} 个目录")
+
+    # 存储img和mask路径
+    data_img = []
+    data_label = []
+    for subdir in dirs:
+        dirname = subdir.split('/')[-1]  # 修正分割符
+        for filename in os.listdir(subdir):
+            img_path = os.path.join(subdir, filename)  # 使用os.path.join更安全
+            if 'mask' in img_path:
+                data_label.append(img_path)
+            else:
+                data_img.append(img_path)
+
+    print(f"原始图像数量: {len(data_img)}")
+    print(f"原始标签数量: {len(data_label)}")
+
+    # 调整文件：确保img和label一一对应
+    data_imgx = []
+    for i in range(len(data_label)):
+        img_mask = data_label[i]
+        img = img_mask[:-9] + '.png'
+        data_imgx.append(img)
+
+    # 筛选有内容的mask
+    data_new_img = []
+    data_new_label = []
+
+    for i in data_label:
+        try:
+            img = cv2.imread(i)
+            if img is not None:
+                value = np.max(img)
+                if value > 0:
+                    data_new_label.append(i)
+                    i_img = i[:-9] + '.png'
+                    data_new_img.append(i_img)
+        except Exception as e:
+            print(f"处理图像 {i} 时出错: {e}")
+
+    print(f"筛选后图像数量: {len(data_new_img)}")
+    print(f"筛选后标签数量: {len(data_new_label)}")
+
+# 定义transforms - 确保图像和标签使用相同的尺寸
+IMG_SIZE = 512
+
+train_image_transformer = transforms.Compose([
+    transforms.Resize((IMG_SIZE, IMG_SIZE)),
+    transforms.ToTensor(),
+])
+
+mask_transformer = transforms.Compose([
+    transforms.Resize((IMG_SIZE, IMG_SIZE), interpolation=transforms.InterpolationMode.NEAREST),
+    transforms.PILToTensor()
+])
+
+test_image_transformer = transforms.Compose([
+    transforms.Resize((IMG_SIZE, IMG_SIZE)),
+    transforms.ToTensor(),
+])
+
+
+# 自定义Dataset类
+class BrainMRIdataSet(Dataset):
+    def __init__(self, img, mask, image_transformer, mask_transformer=None):
+        self.img = img
+        self.mask = mask
+        self.image_transformer = image_transformer
+
+        if mask_transformer is None:
+            self.mask_transformer = transforms.Compose([
+                transforms.Resize((IMG_SIZE, IMG_SIZE), interpolation=transforms.InterpolationMode.NEAREST),
+                transforms.PILToTensor()
+            ])
+        else:
+            self.mask_transformer = mask_transformer
+
+    def __getitem__(self, index):
+        # 如果是虚拟数据，创建随机张量
+        if "dummy" in self.img[index]:
+            img_tensor = torch.randn(3, IMG_SIZE, IMG_SIZE)
+            mask_tensor = torch.randint(0, 5, (IMG_SIZE, IMG_SIZE), dtype=torch.long)
+            return img_tensor, mask_tensor
+
+        img_path = self.img[index]
+        mask_path = self.mask[index]
+
+        img_open = Image.open(img_path).convert('RGB')
+        img_tensor = self.image_transformer(img_open)
+
+        mask_open = Image.open(mask_path)
+        mask_tensor = self.mask_transformer(mask_open)
+
+        if mask_tensor.dtype != torch.long:
+            mask_tensor = mask_tensor.long()
+
+        if mask_tensor.dim() == 3 and mask_tensor.shape[0] == 1:
+            mask_tensor = mask_tensor.squeeze(0)
+
+        return img_tensor, mask_tensor
+
+    def __len__(self):
+        return len(self.img)
+
+
+# 划分数据集
+def split_dataset_by_directories(data_img, data_label, train_ratio=0.8):
+    """
+    根据目录均匀划分数据集
+
+    参数:
+        data_img: 图像路径列表
+        data_label: 标签路径列表
+        train_ratio: 训练集比例
+
+    返回:
+        train_img, train_label, test_img, test_label
+    """
+    # 按目录分组
+    dir_groups = {}
+    for img_path, label_path in zip(data_img, data_label):
+        # 提取目录名
+        dir_name = os.path.basename(os.path.dirname(img_path))
+        if dir_name not in dir_groups:
+            dir_groups[dir_name] = {'imgs': [], 'labels': []}
+        dir_groups[dir_name]['imgs'].append(img_path)
+        dir_groups[dir_name]['labels'].append(label_path)
+
+    print(f"按目录分组完成，共 {len(dir_groups)} 个目录")
+
+    # 对每个目录分别划分训练集和测试集
+    train_img = []
+    train_label = []
+    test_img = []
+    test_label = []
+
+    for dir_name, group in dir_groups.items():
+        imgs = group['imgs']
+        labels = group['labels']
+
+        # 随机打乱
+        combined = list(zip(imgs, labels))
+        random.shuffle(combined)
+        imgs, labels = zip(*combined)
+
+        # 计算划分点
+        split_idx = int(len(imgs) * train_ratio)
+
+        # 添加到训练集和测试集
+        train_img.extend(imgs[:split_idx])
+        train_label.extend(labels[:split_idx])
+        test_img.extend(imgs[split_idx:])
+        test_label.extend(labels[split_idx:])
+
+        # print(f"目录 {dir_name}: 共 {len(imgs)} 个样本, 训练集 {split_idx} 个, 测试集 {len(imgs) - split_idx} 个")
+
+    return train_img, train_label, test_img, test_label
+
+
+# 划分数据集 - 使用新的均匀划分方法
+if len(data_new_img) > 0:
+    train_img, train_label, test_img, test_label = split_dataset_by_directories(
+        data_new_img, data_new_label, train_ratio=0.8
+    )
+else:
+    # 如果没有数据，创建空列表
+    train_img, train_label, test_img, test_label = [], [], [], []
+
+# print(f"训练集大小: {len(train_img)}")
+# print(f"测试集大小: {len(test_img)}")
+
+# 创建数据集
+train_data = BrainMRIdataSet(
+    train_img,
+    train_label,
+    image_transformer=train_image_transformer,
+    mask_transformer=mask_transformer
+)
+
+test_data = BrainMRIdataSet(
+    test_img,
+    test_label,
+    image_transformer=test_image_transformer,
+    mask_transformer=mask_transformer
+)
+
+# 创建数据加载器
+dl_train = DataLoader(train_data, batch_size=4, shuffle=True)  # 减小batch_size
+dl_test = DataLoader(test_data, batch_size=4, shuffle=False)
+
+# 检查数据
+if len(train_data) > 0:
+    sample_img, sample_mask = train_data[0]
+    # print(f"图像形状: {sample_img.shape}, 数据类型: {sample_img.dtype}")
+    # print(f"标签形状: {sample_mask.shape}, 数据类型: {sample_mask.dtype}")
+    # print(f"标签唯一值: {torch.unique(sample_mask)}")
+
+
+# 定义Encoder
+class Encoder(nn.Module):
+    def __init__(self, in_channel, out_channel):
+        super(Encoder, self).__init__()
+        self.conv_relu = nn.Sequential(
+            nn.Conv2d(in_channel, out_channel, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channel, out_channel, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True)
+        )
+        self.maxpool = nn.MaxPool2d(kernel_size=2, stride=2)
+
+    def forward(self, x, if_pool=True):
+        if if_pool:
+            x = self.maxpool(x)
+        x = self.conv_relu(x)
+        return x
+
+
+# 定义Decoder
+class Decoder(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super(Decoder, self).__init__()
+        # 上采样
+        self.up = nn.ConvTranspose2d(in_channels, out_channels, kernel_size=2, stride=2)
+
+        # 卷积层 - 输入通道是上采样后的通道数 + 跳跃连接的通道数
+        self.conv = nn.Sequential(
+            nn.Conv2d(out_channels * 2, out_channels, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True)
+        )
+
+    def forward(self, x, skip):
+        # 上采样
+        x = self.up(x)
+
+        # 跳跃连接 - 确保尺寸匹配
+        diffY = skip.size()[2] - x.size()[2]
+        diffX = skip.size()[3] - x.size()[3]
+
+        x = F.pad(x, [diffX // 2, diffX - diffX // 2,
+                      diffY // 2, diffY - diffY // 2])
+
+        # 拼接跳跃连接
+        x = torch.cat([x, skip], dim=1)
+
+        # 卷积
+        x = self.conv(x)
+        return x
+
+
+# 定义UNet模型
+class Unet(nn.Module):
+    def __init__(self, n_channels=3, n_classes=5):
+        super(Unet, self).__init__()
+        self.n_channels = n_channels
+        self.n_classes = n_classes
+
+        # 编码器
+        self.enc1 = Encoder(n_channels, 64)
+        self.enc2 = Encoder(64, 128)
+        self.enc3 = Encoder(128, 256)
+        self.enc4 = Encoder(256, 512)
+        self.enc5 = Encoder(512, 1024)
+
+        # 解码器
+        self.dec1 = Decoder(1024, 512)  # 输入1024，输出512
+        self.dec2 = Decoder(512, 256)  # 输入512，输出256
+        self.dec3 = Decoder(256, 128)  # 输入256，输出128
+        self.dec4 = Decoder(128, 64)  # 输入128，输出64
+
+        # 最终输出层
+        self.final_conv = nn.Conv2d(64, n_classes, kernel_size=1)
+
+    def forward(self, x):
+        # 编码路径
+        x1 = self.enc1(x, if_pool=False)  # 64 channels, 256x256
+        x2 = self.enc2(x1)  # 128 channels, 128x128
+        x3 = self.enc3(x2)  # 256 channels, 64x64
+        x4 = self.enc4(x3)  # 512 channels, 32x32
+        x5 = self.enc5(x4)  # 1024 channels, 16x16
+
+        # 解码路径
+        d1 = self.dec1(x5, x4)  # 512 channels, 32x32
+        d2 = self.dec2(d1, x3)  # 256 channels, 64x64
+        d3 = self.dec3(d2, x2)  # 128 channels, 128x128
+        d4 = self.dec4(d3, x1)  # 64 channels, 256x256
+
+        # 最终输出
+        output = self.final_conv(d4)  # n_classes channels, 256x256
+        return output
+
+
+# 检查模型
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"使用设备: {device}")
+
+model = Unet().to(device)
+print("模型创建成功")
+
+# 测试模型
+if len(dl_train) > 0:
+    img, label = next(iter(dl_train))
+    img = img.to(device)
+    # print(f"输入形状: {img.shape}")
+    # print(f"标签形状: {label.shape}")
+
+    with torch.no_grad():
+        pred = model(img)
+        # print(f"输出形状: {pred.shape}")
+
+        # 检查尺寸是否匹配
+        if pred.shape[2:] != label.shape[1:]:
+            print(f"警告: 模型输出尺寸 {pred.shape[2:]} 与标签尺寸 {label.shape[1:]} 不匹配!")
+        else:
+            print("模型输出尺寸与标签尺寸匹配!")
+
+
+# 训练函数
+def train_epoch(model, trainloader, testloader, device, loss_fn, optimizer, epoch):
+    model.train()
+    train_correct = 0
+    train_total = 0
+    train_running_loss = 0
+
+    for x, y in tqdm(trainloader, desc=f"训练 Epoch {epoch}"):
+        x, y = x.to(device), y.to(device)
+
+        # 前向传播
+        y_pred = model(x)
+
+        # 检查尺寸是否匹配
+        if y_pred.shape[2:] != y.shape[1:]:
+            print(f"尺寸不匹配: 预测 {y_pred.shape}, 目标 {y.shape}")
+            # 如果尺寸不匹配，调整预测尺寸
+            y_pred = F.interpolate(y_pred, size=y.shape[1:], mode='bilinear', align_corners=True)
+
+        loss = loss_fn(y_pred, y)
+
+        # 反向传播
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+        # 计算指标
+        with torch.no_grad():
+            y_pred_class = torch.argmax(y_pred, dim=1)
+            train_correct += (y_pred_class == y).sum().item()
+            train_total += torch.numel(y)
+            train_running_loss += loss.item()
+
+    train_loss = train_running_loss / len(trainloader)
+    train_acc = train_correct / train_total if train_total > 0 else 0
+
+    # 验证阶段
+    model.eval()
+    test_correct = 0
+    test_total = 0
+    test_running_loss = 0
+
+    with torch.no_grad():
+        for x, y in tqdm(testloader, desc=f"验证 Epoch {epoch}"):
+            x, y = x.to(device), y.to(device)
+            y_pred = model(x)
+
+            # 检查尺寸是否匹配
+            if y_pred.shape[2:] != y.shape[1:]:
+                y_pred = F.interpolate(y_pred, size=y.shape[1:], mode='bilinear', align_corners=True)
+
+            loss = loss_fn(y_pred, y)
+
+            y_pred_class = torch.argmax(y_pred, dim=1)
+            test_correct += (y_pred_class == y).sum().item()
+            test_total += torch.numel(y)
+            test_running_loss += loss.item()
+
+    test_loss = test_running_loss / len(testloader)
+    test_acc = test_correct / test_total if test_total > 0 else 0
+
+    # 打印结果
+    print(f'Epoch {epoch}:')
+    print(f'  训练 - 损失: {train_loss:.4f}, 准确率: {train_acc:.4f}')
+    print(f'  验证 - 损失: {test_loss:.4f}, 准确率: {test_acc:.4f}')
+
+    return train_loss, train_acc, test_loss, test_acc
+
+
+# 创建模型保存目录和日志目录
+os.makedirs('D:/AAApython/AAAcolor/MRI/code/model_pth', exist_ok=True)
+os.makedirs('D:/AAApython/AAAcolor/MRI/code/training_logs', exist_ok=True)
+
+# 设置训练参数
+loss_fn = nn.CrossEntropyLoss()
+optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
+
+# 创建训练日志CSV文件
+timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+csv_filename = f'D:/AAApython/AAAcolor/MRI/code/training_logs/training_log_{timestamp}.csv'
+
+# 写入CSV文件头
+with open(csv_filename, 'w', newline='', encoding='utf-8') as csvfile:
+    fieldnames = ['epoch', 'train_loss', 'train_acc', 'test_loss', 'test_acc', 'timestamp']
+    writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+    writer.writeheader()
+
+print(f"训练日志将保存到: {csv_filename}")
+print("开始训练...")
+
+# 训练模型（如果数据存在）
+if len(dl_train) > 0 and len(dl_test) > 0:
+    num_epochs = 10
+
+    # 存储训练历史用于后续分析
+    training_history = {
+        'epoch': [],
+        'train_loss': [],
+        'train_acc': [],
+        'test_loss': [],
+        'test_acc': []
+    }
+
+    for epoch in range(num_epochs):
+        train_loss, train_acc, test_loss, test_acc = train_epoch(
+            model, dl_train, dl_test, device, loss_fn, optimizer, epoch
+        )
+
+        # 保存到训练历史
+        training_history['epoch'].append(epoch)
+        training_history['train_loss'].append(train_loss)
+        training_history['train_acc'].append(train_acc)
+        training_history['test_loss'].append(test_loss)
+        training_history['test_acc'].append(test_acc)
+
+        # 写入CSV文件
+        current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(csv_filename, 'a', newline='', encoding='utf-8') as csvfile:
+            writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+            writer.writerow({
+                'epoch': epoch,
+                'train_loss': train_loss,
+                'train_acc': train_acc,
+                'test_loss': test_loss,
+                'test_acc': test_acc,
+                'timestamp': current_time
+            })
+
+        # 保存模型
+        model_path = f'D:/AAApython/AAAcolor/MRI/code/model_pth/model_epoch_{epoch}.pth'
+        torch.save(model.state_dict(), model_path)
+        print(f"模型已保存: {model_path}")
+
+    print("训练完成!")
+
+    # 创建训练历史总结
+    summary_filename = f'D:/AAApython/AAAcolor/MRI/code/training_logs/training_summary_{timestamp}.txt'
+    with open(summary_filename, 'w', encoding='utf-8') as f:
+        f.write("训练总结\n")
+        f.write("=" * 50 + "\n")
+        f.write(f"训练时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+        f.write(f"总训练轮数: {num_epochs}\n")
+        f.write(f"最终训练损失: {training_history['train_loss'][-1]:.4f}\n")
+        f.write(f"最终训练准确率: {training_history['train_acc'][-1]:.4f}\n")
+        f.write(f"最终验证损失: {training_history['test_loss'][-1]:.4f}\n")
+        f.write(f"最终验证准确率: {training_history['test_acc'][-1]:.4f}\n")
+        f.write(
+            f"最佳验证准确率: {max(training_history['test_acc']):.4f} (Epoch {training_history['test_acc'].index(max(training_history['test_acc']))})\n")
+        f.write(
+            f"最低验证损失: {min(training_history['test_loss']):.4f} (Epoch {training_history['test_loss'].index(min(training_history['test_loss']))})\n")
+
+    print(f"训练总结已保存到: {summary_filename}")
+
+    # 绘制训练曲线并保存
+    plt.figure(figsize=(12, 5))
+
+    # 损失曲线
+    plt.subplot(1, 2, 1)
+    plt.plot(training_history['epoch'], training_history['train_loss'], label='训练损失')
+    plt.plot(training_history['epoch'], training_history['test_loss'], label='验证损失')
+    plt.xlabel('Epoch')
+    plt.ylabel('Loss')
+    plt.title('训练和验证损失')
+    plt.legend()
+    plt.grid(True)
+
+    # 准确率曲线
+    plt.subplot(1, 2, 2)
+    plt.plot(training_history['epoch'], training_history['train_acc'], label='训练准确率')
+    plt.plot(training_history['epoch'], training_history['test_acc'], label='验证准确率')
+    plt.xlabel('Epoch')
+    plt.ylabel('Accuracy')
+    plt.title('训练和验证准确率')
+    plt.legend()
+    plt.grid(True)
+
+    plt.tight_layout()
+    plot_filename = f'D:/AAApython/AAAcolor/MRI/code/training_logs/training_curves_{timestamp}.png'
+    plt.savefig(plot_filename, dpi=300, bbox_inches='tight')
+    print(f"训练曲线图已保存到: {plot_filename}")
+    plt.close()
+
+else:
+    print("没有足够的数据进行训练")
+
+# 模型推理和可视化（如果数据存在）
+if len(dl_test) > 0:
+    model.eval()
+    img, mask = next(iter(dl_test))
+    img = img.to(device)
+
+    with torch.no_grad():
+        pred_mask = model(img)
+
+        # 确保输出尺寸与标签匹配
+        if pred_mask.shape[2:] != mask.shape[1:]:
+            pred_mask = F.interpolate(pred_mask, size=mask.shape[1:], mode='bilinear', align_corners=True)
+
+    pred_mask = pred_mask.cpu()
+    mask = mask.cpu()
+
+    # 创建可视化目录
+    os.makedirs('D:/AAApython/AAAcolor/MRI/code/visualization', exist_ok=True)
+
+    # 可视化结果并保存
+    num = min(2, img.size(0))
+    fig, axes = plt.subplots(num, 3, figsize=(15, 5 * num))
+
+    if num == 1:
+        axes = axes.reshape(1, -1)
+
+    for i in range(num):
+        # 原图
+        axes[i, 0].imshow(img[i].cpu().permute(1, 2, 0).numpy())
+        axes[i, 0].set_title(f'Original Image {i + 1}')
+        axes[i, 0].axis('off')
+
+        # 真实标签
+        axes[i, 1].imshow(mask[i].cpu().numpy(), cmap='jet')
+        axes[i, 1].set_title(f'Ground Truth {i + 1}')
+        axes[i, 1].axis('off')
+
+        # 预测结果
+        pred_class = torch.argmax(pred_mask[i], dim=0).detach().numpy()
+        axes[i, 2].imshow(pred_class, cmap='jet')
+        axes[i, 2].set_title(f'Prediction {i + 1}')
+        axes[i, 2].axis('off')
+
+    plt.tight_layout()
+    plt.savefig('D:/AAApython/AAAcolor/MRI/code/visualization/prediction_results.png', dpi=300, bbox_inches='tight')
+    print("可视化结果已保存到: D:/AAApython/AAAcolor/MRI/code/visualization/prediction_results.png")
+    plt.close()  # 关闭图形以释放内存
